@@ -1,0 +1,149 @@
+#!/usr/bin/env node
+// Zero-dependency static bundler for the Cloudflare Worker.
+// Resolves relative static imports, strips import/export syntax, wraps modules
+// in a registry, and emits one self-contained dist/worker.mjs with no dynamic
+// imports and no filesystem access.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '..');
+const entry = path.join(root, 'src', 'worker.mjs');
+const outDir = path.join(root, 'dist');
+const outFile = path.join(outDir, 'worker.mjs');
+
+const IMPORT_RE = /^\s*import\s+(?:([\s\S]*?)\s+from\s+)?['"]([^'"]+)['"];?\s*$/gm;
+
+function resolveFile(from, spec) {
+  if (!spec.startsWith('.')) throw new Error(`Only relative imports are supported: ${spec}`);
+  const base = path.resolve(path.dirname(from), spec);
+  for (const candidate of [base, `${base}.mjs`, path.join(base, 'index.mjs')]) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+  }
+  throw new Error(`Cannot resolve ${spec} from ${from}`);
+}
+
+function parseImportClause(clause) {
+  const out = { defaultName: null, namespace: null, named: [] };
+  let rest = clause.trim();
+  const brace = rest.indexOf('{');
+  if (brace !== -1) {
+    const before = rest.slice(0, brace).replace(/,\s*$/, '').trim();
+    if (before.startsWith('*')) out.namespace = before.replace(/^\*\s+as\s+/, '').trim();
+    else if (before) out.defaultName = before;
+    const close = rest.indexOf('}', brace);
+    const inner = rest.slice(brace + 1, close);
+    out.named = inner
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => {
+        const [orig, alias] = s.split(/\s+as\s+/);
+        return { orig: orig.trim(), alias: (alias || orig).trim() };
+      });
+    rest = rest.slice(close + 1).trim();
+  } else {
+    const ns = rest.match(/^\*\s+as\s+([\w$]+)$/);
+    if (ns) {
+      out.namespace = ns[1];
+    } else {
+      out.defaultName = rest;
+    }
+  }
+  return out;
+}
+
+function collect(file, seen = new Set(), order = []) {
+  if (seen.has(file)) return order;
+  seen.add(file);
+  const source = fs.readFileSync(file, 'utf8');
+  const specs = [];
+  for (const match of source.matchAll(IMPORT_RE)) specs.push(match[2]);
+  for (const spec of specs) collect(resolveFile(file, spec), seen, order);
+  order.push(file);
+  return order;
+}
+
+const idOf = (file) => path.relative(root, file).split(path.sep).join('/');
+
+function transform(file) {
+  const source = fs.readFileSync(file, 'utf8');
+  const id = idOf(file);
+  const deps = [];
+  let body = source.replace(IMPORT_RE, (full, clause, spec) => {
+    const depFile = resolveFile(file, spec);
+    const depId = idOf(depFile);
+    if (!deps.includes(depId)) deps.push(depId);
+    if (!clause) return '';
+    const parsed = parseImportClause(clause);
+    const lines = [];
+    if (parsed.defaultName) lines.push(`const ${parsed.defaultName} = __mods[${JSON.stringify(depId)}].default;`);
+    if (parsed.namespace) lines.push(`const ${parsed.namespace} = __mods[${JSON.stringify(depId)}];`);
+    if (parsed.named.length) {
+      lines.push(
+        `const { ${parsed.named.map((n) => (n.orig === n.alias ? n.orig : `${n.orig}: ${n.alias}`)).join(', ')} } = __mods[${JSON.stringify(depId)}];`
+      );
+    }
+    return lines.join('\n');
+  });
+
+  body = body.replace(/^\s*export\s+default\s+/m, 'const __default__ = ');
+  body = body.replace(/^\s*export\s+\{([^}]*)\};?\s*$/gm, (full, names) => {
+    return names
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => {
+        const [orig, alias] = s.split(/\s+as\s+/);
+        const from = orig.trim();
+        const to = (alias || orig).trim();
+        return from === to ? '' : `const ${to} = ${from};`;
+      })
+      .filter(Boolean)
+      .join('\n');
+  });
+  body = body.replace(/^\s*export\s+(async\s+function|function|const|let|var|class)\s+/gm, '$1 ');
+
+  const exported = [];
+  const defaults = /const __default__ = /.test(body);
+  for (const m of body.matchAll(/^\s*(?:async\s+)?function\s+([\w$]+)/gm)) exported.push(m[1]);
+  for (const m of body.matchAll(/^\s*(?:const|let|var)\s+([\w$]+)\s*=/gm)) {
+    if (m[1] !== '__default__') exported.push(m[1]);
+  }
+  if (defaults) exported.push('default: __default__');
+
+  const unique = [...new Set(exported.filter((name) => name !== 'default: __default__'))];
+  const entries = unique.map(
+    (name) => `  ${JSON.stringify(name)}: typeof ${name} === 'undefined' ? undefined : ${name}`
+  );
+  if (defaults) entries.push('  default: __default__');
+  const assigns = entries.join(',\n');
+
+  return {
+    id,
+    deps,
+    code: `__mods[${JSON.stringify(id)}] = (() => {\n${body}\nreturn {\n${assigns}\n};\n})();`
+  };
+}
+
+const order = collect(entry);
+const modules = order.map(transform);
+const id = idOf(entry);
+
+const bundle = `// TILL Worker bundle — generated by scripts/build-worker.mjs.
+// No dynamic imports, no filesystem access, no runtime dependencies.
+const __mods = {};
+${modules.map((m) => m.code).join('\n')}
+const __entry = __mods[${JSON.stringify(id)}];
+export default {
+  async fetch(request, env, ctx) {
+    return __entry.default.fetch(request, env, ctx);
+  }
+};
+`;
+
+fs.mkdirSync(outDir, { recursive: true });
+fs.writeFileSync(outFile, bundle);
+const bytes = fs.statSync(outFile).size;
+console.log(`wrote ${path.relative(root, outFile)} ${bytes} bytes from ${modules.length} modules`);

@@ -1,0 +1,16 @@
+{
+  "name": "till-solana-pay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Price in your local currency. Get paid in USDC. Customers pay with any Solana token.",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node src/server.mjs",
+    "test": "node --test",
+    "build:worker": "node scripts/build-worker.mjs",
+    "capture": "node scripts/capture-fixtures.mjs"
+  }
+}

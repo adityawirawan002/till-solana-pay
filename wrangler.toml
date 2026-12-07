@@ -1,0 +1,10 @@
+name = "till-pay"
+main = "dist/worker.mjs"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+SOLANA_RPC_URL = "https://solana-rpc.publicnode.com"
+
+# Set the CoinGecko Pro key as an encrypted secret, never in this file:
+#   npx wrangler secret put COINGECKO_API_KEY
