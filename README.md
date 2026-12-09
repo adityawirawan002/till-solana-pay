@@ -22,7 +22,7 @@ TILL hides every piece of crypto jargon behind a sunlit, everyday checkout:
    - **Safe to pay** (green): direct USDC or deep pool liquidity (`>= $250k`, est. swap cost `<= 0.5%`).
    - **Smaller market** (amber): moderate depth (`$25k–$250k`) or `0.5%–2%` est. cost, with plain-English advice (*"USDC or SOL gives the most predictable price"*).
    - **Avoid / thin market** (crimson): `< $25k` depth or `> 2%` est. cost — explicitly recommends switching to USDC or SOL.
-3. **Merchant Counter (Create Link & Blink)** — Any merchant enters a business name, item, local price, and currency to immediately generate a scannable **QR code** (pure zero-dependency SVG QR generator), shareable checkout link, and **Solana Action / Blink URL** (`solana-action:...`).
+3. **Merchant Counter (Create Link & Blink)** — Any merchant enters a business name, item, local price, currency, and **merchant USDC wallet** to immediately generate a scannable **QR code** (pure zero-dependency SVG QR generator), shareable checkout link, and **Solana Action / Blink URL** (`solana-action:...`). Custom recipients are validated as base58 32-byte Solana public keys.
 4. **Collapsible Transparency ("How we calculated this")** — Keeps newcomers free of clutter while letting anyone inspect the exact CoinGecko FX rate, token price, pool depth, best DEX pool, and Solana slot.
 
 ---
@@ -54,8 +54,8 @@ CoinGecko Pro powers both sides of every checkout quote:
 ## How Solana is used
 
 1. **Solana Pay URIs & Pure SVG QR Codes (`src/lib/qr.mjs`, `src/lib/actions.mjs`):** Generates standards-compliant `solana:<merchant>?amount=...&spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&label=...&message=...&memo=...` URIs rendered as scannable SVG QR codes (with Phantom & Solflare deep links).
-2. **Solana Actions & Blinks (`GET /actions.json`, `GET/POST /api/actions/pay`):** Implements the Solana Actions spec with `X-Action-Version: 2.1.3`, `X-Blockchain-Ids: solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`, CORS preflight headers, and unsigned transaction previews — **TILL never requests, receives, or stores private keys**.
-3. **Live Solana Mainnet RPC (`getSlot`):** Stamps every quote and checkout receipt with the live Solana mainnet slot and direct Solana Explorer verification link.
+2. **Solana Actions & Blinks (`GET /actions.json`, `GET/POST /api/actions/pay`):** Implements the Solana Actions spec with `X-Action-Version: 2.1.3`, `X-Blockchain-Ids: solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`, CORS preflight headers, and **real unsigned Solana transactions** in live mode. USDC payments are built as SPL Token transfers; other tokens route through the Jupiter Lite Swap API into the merchant's USDC token account. Every transaction gets a fresh mainnet blockhash from a 3-RPC failover set (`api.mainnet-beta.solana.com`, `solana.api.pocket.network`, `solana-rpc.publicnode.com`) and is returned as base64 for the wallet to sign — **TILL never requests, receives, or stores private keys**. Demo mode remains a deterministic preview.
+3. **Live Solana Mainnet RPC (`getSlot`, `getLatestBlockhash`, `getTokenAccountsByOwner`):** Stamps every quote and checkout receipt with the live Solana mainnet slot, resolves the recipient's USDC token account, and attaches a direct Solana Explorer verification link.
 
 ---
 
@@ -67,7 +67,7 @@ Requires **Node.js 22+**. **Zero runtime npm dependencies** — no `npm install`
 git clone https://github.com/adityawirawan002/till-solana-pay.git
 cd till-solana-pay
 
-# 1. Run all 30 unit, QR, multi-fiat, Solana Actions, XSS, and Worker bundle tests
+# 1. Run all 38 unit, QR, multi-fiat, live-transaction, provenance, arbitrary-mint, XSS, and Worker bundle tests
 npm test
 
 # 2. Start local server (zero keys needed in demo mode)

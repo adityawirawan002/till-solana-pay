@@ -374,3 +374,267 @@ test('no committed secrets in fixtures or source', () => {
     assert.doesNotMatch(text, /x-cg-pro-api-key/i, f);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Live transaction + provenance + arbitrary-mint regression tests (P0/P1)
+// ---------------------------------------------------------------------------
+import {
+  buildLegacyTransaction, systemTransfer, bytesToBase64, decodeTransaction,
+  associatedTokenAddress, USDC_MINT, isValidSolanaAddress
+} from '../src/lib/solana-tx.mjs';
+import { MERCHANT_WALLET } from '../src/lib/tokens.mjs';
+
+const BLOCKHASH = '8gZQCe33W1gRvGe7sJFT12pPGRn1uWa7S4gQt7CkWJdG';
+const CUSTOM_RECIPIENT = 'AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA';
+const ARBITRARY_MINT = '7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr';
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function mockFetch(handler) {
+  return async (url, init = {}) => {
+    const u = String(url);
+    let body = null;
+    if (init.body) {
+      try { body = JSON.parse(init.body); } catch { body = null; }
+    }
+    return handler(u, body, init);
+  };
+}
+
+function liveCoinGeckoMock(extra = {}) {
+  return mockFetch((u, body) => {
+    if (u.includes('/simple/price')) return jsonResponse(snap.prices);
+    if (u.includes('/onchain/networks/solana/tokens/') && u.includes('/pools')) return jsonResponse({ data: [] });
+    const tokenMatch = u.match(/\/onchain\/networks\/solana\/tokens\/([^/?]+)$/);
+    if (tokenMatch) {
+      if (extra.token) return jsonResponse(extra.token);
+      return jsonResponse({ error: 'not found' }, 404);
+    }
+    if (u.includes('solana') && body?.method === 'getSlot') {
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: 480_000_000 });
+    }
+    throw new Error(`unexpected live fetch ${u}`);
+  });
+}
+
+function liveRpcMock({ tokenAccounts = [] } = {}) {
+  return mockFetch((u, body) => {
+    if (body?.method === 'getLatestBlockhash') {
+      return jsonResponse({
+        jsonrpc: '2.0', id: 1,
+        result: { context: { slot: 480_000_002 }, value: { blockhash: BLOCKHASH, lastValidBlockHeight: 457_221_139 } }
+      });
+    }
+    if (body?.method === 'getTokenAccountsByOwner') {
+      return jsonResponse({ jsonrpc: '2.0', id: 1, result: { context: { slot: 480_000_002 }, value: tokenAccounts } });
+    }
+    throw new Error(`unexpected RPC method ${body?.method}`);
+  });
+}
+
+test('ATA derivation matches the live merchant USDC token account', async () => {
+  const ata = await associatedTokenAddress(MERCHANT_WALLET, USDC_MINT);
+  assert.equal(ata, '5fKWBgMSiDdqooc5HGDnipSJR6pSgTJF8Nbz5RjXxL6g');
+  assert.equal(isValidSolanaAddress(MERCHANT_WALLET), true);
+  assert.equal(isValidSolanaAddress('not-a-wallet'), false);
+  assert.equal(isValidSolanaAddress('11111111111111111111111111111111'), true);
+});
+
+test('wire transaction decoder accepts a real unsigned legacy transfer', () => {
+  const payer = MERCHANT_WALLET;
+  const tx = buildLegacyTransaction({
+    payer,
+    blockhash: BLOCKHASH,
+    instructions: [systemTransfer({ from: payer, to: CUSTOM_RECIPIENT, lamports: 1_000 }) ]
+  });
+  const b64 = bytesToBase64(tx);
+  const decoded = decodeTransaction(b64);
+  assert.equal(decoded.valid, true);
+  assert.equal(decoded.signatureCount, 1);
+  assert.equal(decoded.version, 0);
+  assert.equal(decoded.requiredSignatures, 1);
+  assert.equal(decoded.blockhash, BLOCKHASH);
+  assert.equal(decoded.instructionCount, 1);
+  assert.throws(() => decodeTransaction('not-base64!!!'), /InvalidCharacterError|invalid|truncated/i);
+});
+
+test('live POST /api/actions/pay returns a real unsigned USDC transaction', async () => {
+  const env = { COINGECKO_API_KEY: 'test-key', __FETCH: liveRpcMock() };
+  const res = await handleRequest(
+    req('/api/actions/pay?mode=live&amount=12.50&currency=EUR&token=USDC&merchant=Test&item=Coffee', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account: MERCHANT_WALLET })
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.type, 'transaction');
+  assert.equal(typeof body.transaction, 'string');
+  assert.ok(body.transaction.length > 100);
+  assert.notEqual(body.transaction, null);
+  const decoded = decodeTransaction(body.transaction);
+  assert.equal(decoded.valid, true);
+  assert.equal(decoded.blockhash, BLOCKHASH);
+  assert.equal(body.route, 'spl-transfer');
+  assert.equal(body.recipient, MERCHANT_WALLET);
+  assert.equal(body.private_keys_touched, false);
+  assert.equal(body.quote.provenance.source, 'fixture-fallback');
+});
+
+test('live POST /api/actions/pay builds a Jupiter swap with a custom recipient', async () => {
+  const payer = MERCHANT_WALLET;
+  const jupTx = bytesToBase64(buildLegacyTransaction({
+    payer,
+    blockhash: 'BBJzDGkzHBWAAMqSTWRcAJzE56ZtupnhcAo5kAiGAHqv',
+    instructions: [systemTransfer({ from: payer, to: CUSTOM_RECIPIENT, lamports: 1_000 })]
+  }));
+  const env = {
+    COINGECKO_API_KEY: 'test-key',
+    __FETCH: mockFetch((u, body) => {
+      if (u.includes('lite-api.jup.ag/swap/v1/quote')) {
+        return jsonResponse({
+          inputMint: 'So11111111111111111111111111111111111111112',
+          inAmount: '10000000', outputMint: USDC_MINT, outAmount: '598554',
+          otherAmountThreshold: '595562', swapMode: 'ExactIn', slippageBps: 50,
+          priceImpactPct: '0.00002', routePlan: [], contextSlot: 480_000_001
+        });
+      }
+      if (u.includes('lite-api.jup.ag/swap/v1/swap')) {
+        return jsonResponse({ swapTransaction: jupTx, lastValidBlockHeight: 457_221_139, transactionVersion: 0 });
+      }
+      if (body?.method === 'getLatestBlockhash') {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { context: { slot: 480_000_003 }, value: { blockhash: BLOCKHASH, lastValidBlockHeight: 457_221_139 } } });
+      }
+      if (body?.method === 'getTokenAccountsByOwner') {
+        return jsonResponse({ jsonrpc: '2.0', id: 1, result: { context: { slot: 480_000_003 }, value: [] } });
+      }
+      throw new Error(`unexpected fetch ${u}`);
+    })
+  };
+  const res = await handleRequest(
+    req(`/api/actions/pay?mode=live&amount=12.50&currency=EUR&token=SOL&merchant=Test&item=Coffee&recipient=${CUSTOM_RECIPIENT}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account: payer })
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.route, 'jupiter-swap');
+  assert.equal(body.recipient, CUSTOM_RECIPIENT);
+  assert.equal(body.destination_token_account, await associatedTokenAddress(CUSTOM_RECIPIENT, USDC_MINT));
+  const decoded = decodeTransaction(body.transaction);
+  assert.equal(decoded.valid, true);
+  assert.equal(decoded.blockhash, BLOCKHASH);
+});
+
+test('POST /api/actions/pay rejects malformed accounts and recipients', async () => {
+  const badAccount = await handleRequest(
+    req('/api/actions/pay?mode=live&amount=5&currency=USD&token=USDC', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account: 'nope' })
+    }),
+    {}
+  );
+  assert.equal(badAccount.status, 400);
+  const badRecipient = await handleRequest(
+    req('/api/actions/pay?mode=live&amount=5&currency=USD&token=USDC&recipient=not-base58', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ account: MERCHANT_WALLET })
+    }),
+    {}
+  );
+  assert.equal(badRecipient.status, 400);
+  assert.match((await badRecipient.json()).message, /recipient/);
+});
+
+test('live /api/quote provenance names the real CoinGecko endpoint and slot', async () => {
+  const env = { COINGECKO_API_KEY: 'test-key', __FETCH: liveCoinGeckoMock() };
+  const res = await handleRequest(req('/api/quote?mode=live&amount=12.5&currency=EUR&token=SOL'), env);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.provenance.source, 'live');
+  assert.match(body.provenance.endpoint, /CoinGecko Pro \/api\/v3\/simple\/price/);
+  assert.equal(body.provenance.coingecko_endpoint, '/api/v3/simple/price');
+  assert.doesNotMatch(body.provenance.endpoint, /fixtures\/snapshot\.json/);
+  assert.equal(body.provenance.slot, 480_000_000);
+});
+
+test('live /api/token-check resolves an arbitrary mint through CoinGecko onchain', async () => {
+  const env = {
+    COINGECKO_API_KEY: 'test-key',
+    __FETCH: mockFetch((u, body) => {
+      if (u.includes('/simple/price')) return jsonResponse(snap.prices);
+      if (u.includes(`/tokens/${ARBITRARY_MINT}/pools`)) {
+        return jsonResponse({
+          data: [{
+            id: 'solana_pool_popcat',
+            attributes: {
+              name: 'POPCAT / USDC', address: 'Pool111111111111111111111111111111111111111',
+              reserve_in_usd: '5000000', volume_usd: { h24: '900000' },
+              base_token_price_usd: '1.23', quote_token_price_usd: '1'
+            },
+            relationships: {
+              dex: { data: { id: 'orca' } },
+              base_token: { data: { id: `solana_${ARBITRARY_MINT}` } },
+              quote_token: { data: { id: `solana_${USDC_MINT}` } }
+            }
+          }]
+        });
+      }
+      if (u.includes(`/tokens/${ARBITRARY_MINT}`)) {
+        return jsonResponse({
+          data: {
+            id: `solana_${ARBITRARY_MINT}`,
+            attributes: {
+              address: ARBITRARY_MINT, name: 'Popcat', symbol: 'POPCAT', decimals: 9,
+              price_usd: '1.23', total_reserve_in_usd: '5000000',
+              volume_usd: { h24: '900000' }, market_cap_usd: '1200000000'
+            }
+          }
+        });
+      }
+      if (u.includes('/onchain/networks/solana/tokens/') && u.includes('/pools')) return jsonResponse({ data: [] });
+      if (body?.method === 'getSlot') return jsonResponse({ jsonrpc: '2.0', id: 1, result: 480_000_001 });
+      throw new Error(`unexpected fetch ${u}`);
+    })
+  };
+  const res = await handleRequest(req(`/api/token-check?mode=live&mint=${ARBITRARY_MINT}`), env);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.known, true);
+  assert.equal(body.preset, false);
+  assert.equal(body.symbol, 'POPCAT');
+  assert.equal(body.name, 'Popcat');
+  assert.equal(body.price_usd, 1.23);
+  assert.equal(body.liquidity_usd, 5_000_000);
+  assert.equal(body.volume_24h_usd, 900_000);
+  assert.ok(['safe', 'caution', 'avoid'].includes(body.safety));
+  assert.equal(body.provenance.source, 'live');
+  assert.match(body.provenance.endpoint, /\/onchain\/networks\/solana\/tokens\//);
+  assert.equal(body.provenance.slot, 480_000_001);
+});
+
+test('live token-check returns a clean not-found for an unlisted mint', async () => {
+  const env = {
+    COINGECKO_API_KEY: 'test-key',
+    __FETCH: mockFetch((u, body) => {
+      if (u.includes('/simple/price')) return jsonResponse(snap.prices);
+      if (u.includes('/pools')) return jsonResponse({ data: [] });
+      if (u.includes('/onchain/networks/solana/tokens/')) return jsonResponse({ error: 'not found' }, 404);
+      if (body?.method === 'getSlot') return jsonResponse({ jsonrpc: '2.0', id: 1, result: 480_000_000 });
+      throw new Error(`unexpected fetch ${u}`);
+    })
+  };
+  const res = await handleRequest(req(`/api/token-check?mode=live&mint=${ARBITRARY_MINT}`), env);
+  const body = await res.json();
+  assert.equal(body.known, false);
+  assert.equal(body.reason, 'not_found');
+});

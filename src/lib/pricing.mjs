@@ -142,7 +142,7 @@ export function plainCost(usd) {
   return `$${cents.toFixed(2)}`;
 }
 
-export function quote({ snapshot, amount, currency, tokenSymbol = 'USDC', merchant, item }) {
+export function quote({ snapshot, amount, currency, tokenSymbol = 'USDC', merchant, item, provenance }) {
   const code = String(currency || 'USD').toUpperCase();
   const fiat = FIAT_BY_CODE[code];
   if (!fiat) throw new Error(`Unsupported currency ${code}`);
@@ -201,7 +201,7 @@ export function quote({ snapshot, amount, currency, tokenSymbol = 'USDC', mercha
     },
     merchant: merchant || 'Kopi & Co.',
     item: item || 'Counter order',
-    provenance: {
+    provenance: provenance || {
       source: 'demo',
       endpoint: 'fixtures/snapshot.json',
       as_of: snapshot.captured_at,

@@ -1,5 +1,6 @@
 // Solana Pay URI + Solana Actions / Blink builders. Unsigned only.
 import { MERCHANT_WALLET, TOKEN_BY_SYMBOL, USDC } from './tokens.mjs';
+import { isValidSolanaAddress } from './solana-tx.mjs';
 
 export const ACTION_VERSION = '2.1.3';
 
@@ -9,6 +10,14 @@ function amountString(amount, decimals) {
 }
 
 const QR_BYTE_BUDGET = 213; // QR version 10, ECC M
+
+export function validateRecipient(value) {
+  if (value == null || value === '') return MERCHANT_WALLET;
+  if (!isValidSolanaAddress(String(value))) {
+    throw new Error('recipient must be a base58 32-byte Solana public key');
+  }
+  return String(value);
+}
 
 export function solanaPayUri({ recipient = MERCHANT_WALLET, amountUsdc, label, message, memo }) {
   if (!recipient || typeof recipient !== 'string') throw new Error('recipient required');
@@ -38,13 +47,14 @@ export function solanaPayUri({ recipient = MERCHANT_WALLET, amountUsdc, label, m
   return build();
 }
 
-export function actionUrl(origin, { amount, currency, token, tokenSymbol, merchant, item }) {
+export function actionUrl(origin, { amount, currency, token, tokenSymbol, merchant, item, recipient }) {
   const u = new URL('/api/actions/pay', origin);
   u.searchParams.set('amount', String(amount));
   u.searchParams.set('currency', String(currency));
   u.searchParams.set('token', String(token || tokenSymbol));
   if (merchant) u.searchParams.set('merchant', String(merchant));
   if (item) u.searchParams.set('item', String(item));
+  if (recipient) u.searchParams.set('recipient', String(recipient));
   return u.toString();
 }
 
@@ -74,14 +84,15 @@ export function actionMetadata({ origin, params, quote }) {
   };
 }
 
-// Deterministic unsigned transaction preview. This is NOT a signed transaction and
-// never touches a private key. Live swaps are built by Jupiter in the browser.
+// Deterministic unsigned transaction preview for demo mode. This is NOT a signed
+// transaction and never touches a private key. Live swaps are built by
+// buildPaymentTransaction() with a fresh mainnet blockhash.
 export function transactionPreview({ quote, merchantWallet = MERCHANT_WALLET }) {
   const memo = `TILL:${quote.merchant}:${quote.fiatDisplay}`.slice(0, 120);
   return {
     type: 'transaction',
     transaction: null,
-    message: `Preview only. Open in a Solana wallet to build the unsigned swap for ${quote.token.display}.`,
+    message: `Preview only. Switch to live mode to build an unsigned transaction for ${quote.token.display}.`,
     preview: {
       payer: 'wallet-selected',
       recipient: merchantWallet,

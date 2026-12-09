@@ -73,6 +73,7 @@ function tokenButtons(active, tokenSafety = {}) {
 
 function quotePanel({ quote, mode, origin }) {
   const payUri = solanaPayUri({
+    recipient: quote.recipient,
     amountUsdc: quote.usdcAmount,
     label: quote.merchant,
     message: `${quote.item} · ${quote.fiatDisplay}`,
@@ -83,7 +84,8 @@ function quotePanel({ quote, mode, origin }) {
     currency: quote.currency,
     token: quote.token.symbol,
     merchant: quote.merchant,
-    item: quote.item
+    item: quote.item,
+    recipient: quote.recipient
   });
   return `<section class="pay-card" aria-labelledby="pay-title">
     <div class="qr-frame">
@@ -200,6 +202,8 @@ function merchantPanel({ quote, mode, origin, linkQr }) {
             <label>Price<input name="amount" type="number" min="0.01" step="0.01" value="${esc(quote.fiatAmount)}" required /></label>
             <label>Currency<select name="currency">${FIATS.map((f) => `<option value="${f.code}" ${f.code === quote.currency ? 'selected' : ''}>${f.code} · ${esc(f.name)}</option>`).join('')}</select></label>
           </div>
+          <label>Merchant wallet (USDC recipient)<input name="recipient" value="${esc(quote.recipient)}" maxlength="44" autocomplete="off" spellcheck="false" required /></label>
+          <p class="field-note">Payments settle to this Solana address. Defaults to the demo merchant wallet.</p>
           <button class="btn btn-primary btn-wide" type="submit">Create payment link</button>
           <p class="field-note" id="counter-note">A link and QR code appear here.</p>
         </form>
@@ -273,7 +277,7 @@ export function renderPage({ quote, mode = 'demo', origin = 'http://localhost:87
   <footer class="footer">
     <div class="footer-brand"><span class="brand-word small">TILL</span><span>Local price. Global payment.</span></div>
     <p class="attrib">Data provided by CoinGecko · On-chain data provided by GeckoTerminal</p>
-    <p class="attrib-dim">Demo merchant wallet: <code>${esc(quote ? '6qH4jj…i9Vk' : '')}</code> · No keys held by TILL.</p>
+    <p class="attrib-dim">Merchant wallet: <code>${esc(quote?.recipient ? quote.recipient.slice(0, 6) + '…' + quote.recipient.slice(-4) : '')}</code> · No keys held by TILL.</p>
   </footer>
 </div>
 ${receiptDialog()}
@@ -505,6 +509,7 @@ const CLIENT = `
     merchant: $('#counter-form input[name=merchant]')?.value || 'Kopi & Co.',
     item: $('#counter-form input[name=item]')?.value || 'Two flat whites',
     token: $('.token.is-active')?.dataset.token || 'SOL',
+    recipient: $('#counter-form input[name=recipient]')?.value || '',
     mode: new URLSearchParams(location.search).get('mode') === 'live' ? 'live' : 'demo'
   };
   let lastQuote = null;
@@ -565,7 +570,7 @@ const CLIENT = `
     const counterQr = $('#counter-qr');
     if (counterQr && q.linkQr) counterQr.innerHTML = q.linkQr;
     const counterUrl = $('#counter-url');
-    if (counterUrl) counterUrl.textContent = location.origin + '/demo?a=' + encodeURIComponent(q.fiatAmount) + '&c=' + q.currency + '&m=' + encodeURIComponent(q.merchant).slice(0, 48) + '&i=' + encodeURIComponent(q.item).slice(0, 56);
+    if (counterUrl) counterUrl.textContent = location.origin + '/demo?a=' + encodeURIComponent(q.fiatAmount) + '&c=' + q.currency + '&m=' + encodeURIComponent(q.merchant).slice(0, 48) + '&i=' + encodeURIComponent(q.item).slice(0, 56) + (q.recipient ? '&recipient=' + encodeURIComponent(q.recipient) : '');
     const copyLinkBtn = $('#copy-link');
     if (copyLinkBtn && counterUrl) copyLinkBtn.dataset.copy = counterUrl.textContent;
     const copyBlinkBtn = $('#copy-counter-blink');
@@ -602,7 +607,7 @@ const CLIENT = `
   async function refresh() {
     const params = new URLSearchParams({
       amount: String(state.amount), currency: state.currency, token: state.token,
-      merchant: state.merchant, item: state.item, mode: state.mode
+      merchant: state.merchant, item: state.item, recipient: state.recipient, mode: state.mode
     });
     try {
       const q = await json('/api/quote?' + params.toString());
@@ -637,11 +642,16 @@ const CLIENT = `
     if (!mint) return;
     try {
       const r = await json('/api/token-check?mint=' + encodeURIComponent(mint) + '&mode=' + state.mode);
-      if (r.known) {
+      if (r.known && r.preset) {
         state.token = r.symbol;
         $('#mint-note').textContent = 'Found ' + r.name + ' (' + r.symbol + '). Checking the price now.';
         $('#mint-note').classList.remove('is-warn');
         refresh();
+      } else if (r.known) {
+        const price = r.price_usd ? '$' + Number(r.price_usd).toPrecision(4) : 'live price unavailable';
+        const liq = r.liquidity_usd ? '$' + Math.round(r.liquidity_usd).toLocaleString('en-US') + ' liquidity' : 'liquidity unavailable';
+        $('#mint-note').textContent = 'Found ' + (r.name || r.symbol || 'token') + ' · ' + price + ' · ' + liq + ' · ' + (r.safety_label || r.safety) + '. Pay with USDC or SOL to check out.';
+        $('#mint-note').classList.remove('is-warn');
       } else {
         $('#mint-note').textContent = 'We could not verify this token. Pay with USDC or SOL to stay safe.';
         $('#mint-note').classList.add('is-warn');
@@ -687,8 +697,9 @@ const CLIENT = `
     const f = new FormData(e.currentTarget);
     state.amount = Number(f.get('amount')); state.currency = String(f.get('currency'));
     state.merchant = String(f.get('merchant')); state.item = String(f.get('item'));
-    const url = location.origin + '/demo?a=' + encodeURIComponent(state.amount) + '&c=' + encodeURIComponent(state.currency) + '&m=' + encodeURIComponent(state.merchant.slice(0, 48)) + '&i=' + encodeURIComponent(state.item.slice(0, 56));
-    const action = location.origin + '/api/actions/pay?amount=' + encodeURIComponent(state.amount) + '&currency=' + encodeURIComponent(state.currency) + '&token=USDC&merchant=' + encodeURIComponent(state.merchant) + '&item=' + encodeURIComponent(state.item);
+    state.recipient = String(f.get('recipient') || '');
+    const url = location.origin + '/demo?a=' + encodeURIComponent(state.amount) + '&c=' + encodeURIComponent(state.currency) + '&m=' + encodeURIComponent(state.merchant.slice(0, 48)) + '&i=' + encodeURIComponent(state.item.slice(0, 56)) + (state.recipient ? '&recipient=' + encodeURIComponent(state.recipient) : '');
+    const action = location.origin + '/api/actions/pay?amount=' + encodeURIComponent(state.amount) + '&currency=' + encodeURIComponent(state.currency) + '&token=USDC&merchant=' + encodeURIComponent(state.merchant) + '&item=' + encodeURIComponent(state.item) + (state.recipient ? '&recipient=' + encodeURIComponent(state.recipient) : '');
     const u = $('#counter-url'); if (u) u.textContent = url;
     const link = $('#copy-link'); if (link) link.dataset.copy = url;
     const bl = $('#copy-counter-blink'); if (bl) bl.dataset.copy = 'solana-action:' + action;
